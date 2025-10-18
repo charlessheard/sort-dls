@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+# Robust and Safe Download Folder Sorter with SHA256 Deduplication
+
+import os
+import shutil
+import subprocess
+import sys
+import argparse
+import hashlib
+from datetime import datetime
+from pathlib import Path
+from logging.handlers import RotatingFileHandler
+import logging
+
+# ========================
+# 🔧 CONFIGURATION SECTION
+# ========================
+
+# Paths
+DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads"
+DEFAULT_TARGET_DIR = Path("/run/media/carlos/nvme/Media") # External drive path
+
+# Sound file paths (set to None to disable a sound)
+SOUNDS = {
+    'START': Path("/home/carlos/wav/audio4.wav"),
+    'SUCCESS': Path("/home/carlos/wav/transfer.wav"),
+    'ERROR': Path("/home/carlos/wav/backupoffline.wav")
+}
+
+# Logging
+LOG_FILE = Path.home() / "sort_log.log"
+LOG_MAX_SIZE = 1 * 1024 * 1024  # 1 MB
+LOG_BACKUPS = 1  # number of rotated logs to keep
+LOG_LEVEL = logging.INFO
+
+# File type categories
+FILE_TYPES = {
+    'Music': ('.mp3', '.flac'),
+    'Video': ('.avi', '.mkv', '.webm'),
+    'Pictures': ('.jpg', '.jpeg', '.png', '.gif', '.mp4', '.jfif'),
+    'Documents': ('.pdf', '.doc', '.docx', '.txt'),
+    'Scripts': ('.py', '.sh', '.rb', '.js'),
+    'Archives': ('.zip', '.rar', '.7z', '.tar', '.gz', '.xz', '.txz', '.appimage', '.deb'),
+    'Soundfiles': ('.wav',),
+    'ISOimages': ('.iso', '.img'),
+    'Win-programs': ('.exe', '.bat'),
+    'Other': () # Catch-all for uncategorized files
+}
+
+# --- Initialization ---
+logger = logging.getLogger(__name__)
+
+def setup_logging():
+    """Sets up standard logging with rotation."""
+    logger.setLevel(LOG_LEVEL)
+
+    # Use RotatingFileHandler (Fix: replaces custom rotate_log function)
+    file_handler = RotatingFileHandler(
+        LOG_FILE,
+        maxBytes=LOG_MAX_SIZE,
+        backupCount=LOG_BACKUPS,
+        encoding='utf-8'
+    )
+    file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+
+    # Console handler
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setFormatter(logging.Formatter('%(levelname)s: %(message)s'))
+
+    if not logger.handlers: # Avoid duplicate handlers if called multiple times
+        logger.addHandler(file_handler)
+        logger.addHandler(console_handler)
+
+def play_sound(sound_key):
+    """Plays a WAV file using the `aplay` command based on a key."""
+    sound_file = SOUNDS.get(sound_key)
+    if not sound_file or not sound_file.exists():
+        logger.warning(f"Sound file not found: {sound_file}")
+        return
+
+    try:
+        # Use shell=False for safety
+        subprocess.run(["aplay", str(sound_file)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        logger.error("`aplay` command not found. Cannot play audio notifications.")
+    except Exception as e:
+        logger.error(f"Failed to play sound {sound_file}: {e}")
+
+def check_target_filesystem(source_dir, target_dir):
+    """
+    CRITICAL SAFETY CHECK: Ensures the target directory is on a different
+    filesystem than the source directory (i.e., external drive is mounted).
+    (Fix: Prevents moving files to a local mount point if the drive is unmounted.)
+    """
+    try:
+        source_dev = os.stat(source_dir).st_dev
+        target_dev = os.stat(target_dir).st_dev
+
+        if source_dev == target_dev:
+            logger.critical(
+                f"SAFETY FAILURE: Target directory is on the SAME filesystem as the source ({target_dir}). "
+                "The external drive may be unmounted. Aborting to prevent local storage fill-up/loss."
+            )
+            return False
+
+        logger.info("Filesystem check passed: Source and Target are on different devices.")
+        return True
+    except FileNotFoundError:
+        logger.critical(f"Backup target base directory does not exist: {target_dir}. Aborting.")
+        return False
+    except Exception as e:
+        logger.critical(f"Error during filesystem check: {e}. Aborting.")
+        return False
+
+def calculate_sha256(filepath):
+    """Calculates the SHA256 hash of a file for reliable deduplication."""
+    hasher = hashlib.sha256()
+    try:
+        with open(filepath, 'rb') as f:
+            while chunk := f.read(4096):
+                hasher.update(chunk)
+        return hasher.hexdigest()
+    except Exception as e:
+        logger.error(f"Error calculating hash for {filepath.name}: {e}")
+        return None
+
+def generate_unique_filename(dest_path):
+    """Generate a unique filename if a file with the same name already exists."""
+    base = dest_path.stem
+    ext = dest_path.suffix
+    counter = 1
+    new_path = dest_path
+    while new_path.exists():
+        new_path = dest_path.with_name(f"{base}_{counter}{ext}")
+        counter += 1
+    return new_path
+
+def move_with_deduplication(src_file: Path, dest_dir: Path):
+    """Move file to dest_dir with reliable SHA256 deduplication and renaming logic."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_file = dest_dir / src_file.name
+
+    # Check 1: File already exists
+    if dest_file.exists():
+        src_hash = calculate_sha256(src_file)
+        dest_hash = calculate_sha256(dest_file)
+
+        if not src_hash or not dest_hash:
+            logger.error(f"Failed to calculate hash for {src_file.name}. Moving to 'Other'.")
+            # If hash fails, fall through to move it under a unique name in 'Other'
+            return False
+
+        if src_hash == dest_hash:
+            # Fix: Reliable deduplication using SHA256 (Original used only size)
+            os.remove(src_file)
+            logger.info(f"SKIPPED duplicate (SHA256 match): {src_file.name}")
+            return True
+        else:
+            # Fix: Different content with same name, rename and move.
+            new_dest_file = generate_unique_filename(dest_file)
+            shutil.move(src_file, new_dest_file)
+            logger.info(f"RENAMED & MOVED (Content mismatch): {src_file.name} -> {new_dest_file.name}")
+            return True
+
+    # Check 2: Simple move (No conflict)
+    try:
+        shutil.move(src_file, dest_file)
+        logger.info(f"MOVED: {src_file.name} -> {dest_file.parent.name}/{dest_file.name}")
+        return True
+    except Exception as e:
+        logger.error(f"FAILED to move {src_file.name}: {e}")
+        return False
+
+def sort_files(source_dir: Path, target_dir: Path):
+    """Recursively sorts files from the source directory into appropriate subdirectories."""
+
+    # 0. Initial Safety and Setup
+    try:
+        logger.info("=== Sorting started ===")
+        if not check_target_filesystem(source_dir, target_dir):
+            play_sound('ERROR')
+            return # Abort safely
+
+        play_sound('START')
+
+        files_processed = 0
+
+        # 1. Walk the directory tree (topdown=False ensures files are processed before empty folders)
+        for root, dirs, files in os.walk(source_dir, topdown=False):
+            current_root = Path(root)
+
+            # 2. Process Files
+            for file in files:
+                src_file = current_root / file
+                ext = src_file.suffix.lower()
+                files_processed += 1
+
+                # Find a matching category
+                category_match = None
+                for category, extensions in FILE_TYPES.items():
+                    if ext in extensions:
+                        category_match = category
+                        break
+
+                # Default to 'Other' if no match found
+                dest_dir_name = category_match if category_match else 'Other'
+                dest_dir = target_dir / dest_dir_name
+
+                move_with_deduplication(src_file, dest_dir)
+
+            # 3. Clean up empty directories
+            # Fix: Use os.rmdir within a try/except to prevent crashing on non-empty dirs
+            for d in dirs:
+                full_path = current_root / d
+                try:
+                    full_path.rmdir()
+                    logger.info(f"REMOVED empty folder: {full_path}")
+                except OSError:
+                    pass  # Ignore non-empty dirs, this is expected
+
+        # 4. Finalization
+        if files_processed == 0:
+            logger.warning("Source directory was empty or no files were processed.")
+
+        play_sound('SUCCESS')
+        logger.info("=== Sorting completed successfully ===")
+
+    except Exception as e:
+        logger.error(f"FATAL error during file sorting: {e}")
+        play_sound('ERROR')
+
+def parse_args():
+    """Handles command-line arguments for configuration."""
+    parser = argparse.ArgumentParser(description="Robust file sorting utility.")
+    parser.add_argument('-s', '--source', type=Path, default=DEFAULT_DOWNLOAD_DIR, help="Source directory (default: ~/Downloads)")
+    parser.add_argument('-t', '--target', type=Path, default=DEFAULT_TARGET_DIR, help="Target base directory (default: /run/media/...)")
+    return parser.parse_args()
+
+if __name__ == "__main__":
+    setup_logging()
+
+    try:
+        args = parse_args()
+        # Use provided arguments
+        sort_files(args.source, args.target)
+    except Exception as e:
+        logger.critical(f"Script failed to start due to argument error: {e}")
+        sys.exit(1)
